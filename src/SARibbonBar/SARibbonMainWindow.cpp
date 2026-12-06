@@ -9,11 +9,7 @@
 #include <QApplication>
 #include <QAbstractButton>
 #include <QDebug>
-#include <QFile>
-#include <QHash>
 #include <QPainter>
-#include <QPen>
-#include <QWindowStateChangeEvent>
 #include <QScreen>
 #include <QTimer>
 
@@ -134,6 +130,12 @@ public:
     bool mFrameShadowEnabled { false };                ///< 是否启用 DWM 系统阴影（仅 Windows 非 QWK 路径）
     mutable QColor mThemeBorderColor;                  ///< 主题 border-color 缓存（无效色表示主题未提供）
     mutable bool mThemeBorderColorResolved { false };  ///< 主题 border-color 是否已解析
+#if defined(Q_OS_WIN) && !SARIBBON_USE_3RDPARTY_FRAMELESSHELPER
+    // 普通状态下的窗口矩形（物理像素）：系统真最大化还原时必须由自己记录。Win11 上 Qt 会用
+    // 屏幕坐标覆盖 WINDOWPLACEMENT::rcNormalPosition（纠偏只在 Win10 做），任务栏不在底部时
+    // 该字段整体偏移，QWidget::normalGeometry() 也随之不可信
+    RECT mNormalRect {};
+#endif
 #if SARIBBON_USE_3RDPARTY_FRAMELESSHELPER
     QWK::WidgetWindowAgent* mFramelessHelper { nullptr };
 #else
@@ -193,7 +195,7 @@ void SARibbonMainWindow::PrivateData::checkMainWindowFlag()
 
 /**
  * @brief 解析边框颜色：自定义色优先，其次主题调色板的 border-color，最后退回窗口色加深
- * @note 主题调色板解析结果会缓存，由 setRibbonTheme 在主题切换时失效；窗口色兜底每次都取当前 palette
+ * @note 主题调色板解析结果会缓存，主题/调色板变化时失效；窗口色兜底每次取当前 palette
  */
 QColor SARibbonMainWindow::PrivateData::resolvedFrameBorderColor() const
 {
@@ -827,164 +829,117 @@ void SARibbonMainWindow::setFrameBorderColor(const QColor& color)
 
 #if defined(Q_OS_WIN) && !SARIBBON_USE_3RDPARTY_FRAMELESSHELPER
 namespace {
-// dwmapi 动态解析（照抄 QWK qwkwindowsextra_p.h 的做法，不引入链接期依赖）
-typedef HRESULT(WINAPI* DwmExtendFrameIntoClientAreaPtr)(HWND, const MARGINS*);
-typedef HRESULT(WINAPI* DwmIsCompositionEnabledPtr)(BOOL*);
-typedef HRESULT(WINAPI* DwmSetWindowAttributePtr)(HWND, DWORD, LPCVOID, DWORD);
-
-DwmExtendFrameIntoClientAreaPtr dwmExtendFrameIntoClientArea()
+// dwmapi 的两个入口一次性解析（不引入链接期依赖）。函数级静态量的初始化是线程安全的；
+// 每次 LoadLibrary 都会增加模块引用计数，不能放进反复执行的路径
+struct DwmApi
 {
-    static DwmExtendFrameIntoClientAreaPtr fn = nullptr;
-    static bool resolved = false;
-    if (!resolved) {
-        resolved = true;
+    HRESULT(WINAPI* extendFrameIntoClientArea)(HWND, const MARGINS*);
+    HRESULT(WINAPI* setWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+};
+
+const DwmApi& dwmApi()
+{
+    static const DwmApi api = [] {
+        DwmApi result { nullptr, nullptr };
         HMODULE dwm = ::LoadLibraryW(L"dwmapi.dll");
-        if (dwm) {
-            fn = reinterpret_cast< DwmExtendFrameIntoClientAreaPtr >(
-                ::GetProcAddress(dwm, "DwmExtendFrameIntoClientArea"));
+        if (!dwm) {
+            return result;
         }
-    }
-    return fn;
+        result.extendFrameIntoClientArea = reinterpret_cast< decltype(result.extendFrameIntoClientArea) >(
+            ::GetProcAddress(dwm, "DwmExtendFrameIntoClientArea"));
+        result.setWindowAttribute =
+            reinterpret_cast< decltype(result.setWindowAttribute) >(::GetProcAddress(dwm, "DwmSetWindowAttribute"));
+        return result;
+    }();
+    return api;
 }
 
-DwmSetWindowAttributePtr dwmSetWindowAttribute()
-{
-    static DwmSetWindowAttributePtr fn = nullptr;
-    static bool resolved = false;
-    if (!resolved) {
-        resolved = true;
-        HMODULE dwm = ::LoadLibraryW(L"dwmapi.dll");
-        if (dwm) {
-            fn = reinterpret_cast< DwmSetWindowAttributePtr >(::GetProcAddress(dwm, "DwmSetWindowAttribute"));
-        }
-    }
-    return fn;
-}
-
-bool isDwmCompositionEnabled()
-{
-    DwmIsCompositionEnabledPtr fn = nullptr;
-    HMODULE dwm                   = ::LoadLibraryW(L"dwmapi.dll");
-    if (dwm) {
-        fn = reinterpret_cast< DwmIsCompositionEnabledPtr >(::GetProcAddress(dwm, "DwmIsCompositionEnabled"));
-    }
-    if (!fn) {
-        return false;
-    }
-    BOOL enabled = FALSE;
-    return SUCCEEDED(fn(&enabled)) && enabled;
-}
-
-// Win11 22000+ 的 DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE。旧 SDK 未定义，这里按值使用；
-// 旧系统上 DwmSetWindowAttribute 会返回失败，对外观没有影响
+// Win11 22000+ 的 DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE（SDK 里分别是枚举值和宏，取值是稳定 ABI）。
+// 旧系统上 DwmSetWindowAttribute 会失败，此时边框只由 paintEvent() 自绘，不影响既有外观
 constexpr DWORD DWM_BORDER_COLOR_ATTRIBUTE = 34;
 constexpr DWORD DWM_COLOR_NONE             = 0xFFFFFFFE;
 
-// 给无边框窗口补/去 WS_THICKFRAME（可调整尺寸边框）：DWM 阴影与系统 resize 光标依赖它，
-// 不加 WS_CAPTION 避免系统标题栏出现
-void applyShadowStyle(HWND hwnd, bool on)
+// 系统真最大化（Aero Snap、Win+Up）的窗口还原时，Qt 对无边框窗口只做 MoveWindow：既不清
+// WS_MAXIMIZE，也没有可用的普通几何（m_savedFrameGeometry 只在自己最大化时写入），系统会把
+// 这次移动弹回最大化尺寸，表现为还原按钮无反应、拖动还原卡在最大化尺寸上。这里补齐这次还原：
+// 摘掉 WS_MAXIMIZE，并用跟踪到的普通矩形覆盖目标几何。
+// qtMaximized 为真表示 Qt 已认为窗口还原（系统还原比 Qt 的状态同步更早）；只处理比工作区更小的
+// 目标，最大化是从小变大，不受影响
+void completeNativeMaximizeRestore(HWND hwnd, WINDOWPOS* pos, const RECT& normalRect, bool qtMaximized)
 {
-    const LONG_PTR style  = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
-    const LONG_PTR wanted = on ? (style | WS_THICKFRAME) : (style & ~WS_THICKFRAME);
-    if (wanted != style) {
-        ::SetWindowLongPtrW(hwnd, GWL_STYLE, wanted);
-        // 触发非客户区重算
-        ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                       SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-}
-
-// 应用 DWM 阴影：DwmExtendFrameIntoClientArea 把 frame 扩入客户区（阴影随之出现）
-void applyDwmShadow(HWND hwnd, bool on)
-{
-    auto fn = dwmExtendFrameIntoClientArea();
-    if (!fn || !isDwmCompositionEnabled()) {
+    if (!pos || (pos->flags & SWP_NOSIZE) || (!qtMaximized && !::IsZoomed(hwnd))) {
         return;
     }
-    MARGINS margins = on ? MARGINS { 0, 0, 0, 1 }  // 底部 1px：保留阴影所需的 frame 痕迹
-                         : MARGINS { 0, 0, 0, 0 };
-    fn(hwnd, &margins);
-}
-
-// 设置系统绘制的 1px 边框颜色（DWM_COLOR_NONE 表示不画）
-void applyDwmBorderColor(HWND hwnd, DWORD color)
-{
-    if (auto fn = dwmSetWindowAttribute()) {
-        fn(hwnd, DWM_BORDER_COLOR_ATTRIBUTE, &color, sizeof(color));
-    }
-}
-
-// 系统真最大化（Aero Snap、Win+Up）的窗口再还原时，Qt 只做 MoveWindow：既不清 WS_MAXIMIZE，
-// 也没有记录普通几何（m_savedFrameGeometry 只在自己最大化时写入），Windows 会把这次移动弹回
-// 最大化尺寸，表现为还原按钮点了没反应、拖动还原卡在最大化尺寸上。
-// 这里补齐这次还原：摘掉 WS_MAXIMIZE，并用系统记录的普通位置（GetWindowPlacement）覆盖 Qt
-// 传下来的无效几何，返回 true 表示已改写这次 WINDOWPOS。
-// 只处理比工作区更小的几何（真正的还原），最大化本身是从小变大，不受影响。
-bool completeNativeMaximizeRestore(HWND hwnd, WINDOWPOS* pos)
-{
-    if (!pos || (pos->flags & SWP_NOSIZE) || !::IsZoomed(hwnd)) {
-        return false;
+    if (normalRect.right <= normalRect.left || normalRect.bottom <= normalRect.top) {
+        return;
     }
     MONITORINFO monitorInfo {};
     monitorInfo.cbSize = sizeof(MONITORINFO);
-    WINDOWPLACEMENT placement {};
-    placement.length = sizeof(WINDOWPLACEMENT);
-    if (!::GetMonitorInfoW(::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitorInfo)
-        || !::GetWindowPlacement(hwnd, &placement)) {
-        return false;
+    if (!::GetMonitorInfoW(::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitorInfo)) {
+        return;
     }
     const int workWidth  = monitorInfo.rcWork.right - monitorInfo.rcWork.left;
     const int workHeight = monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
     if (pos->cx >= workWidth && pos->cy >= workHeight) {
-        return false;
+        return;
     }
-    const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
-    ::SetWindowLongPtrW(hwnd, GWL_STYLE, style & ~WS_MAXIMIZE);
-    const RECT& normal = placement.rcNormalPosition;
-    pos->x             = normal.left;
-    pos->y             = normal.top;
-    pos->cx            = normal.right - normal.left;
-    pos->cy            = normal.bottom - normal.top;
-    return true;
+    ::SetWindowLongPtrW(hwnd, GWL_STYLE, ::GetWindowLongPtrW(hwnd, GWL_STYLE) & ~WS_MAXIMIZE);
+    pos->x  = normalRect.left;
+    pos->y  = normalRect.top;
+    pos->cx = normalRect.right - normalRect.left;
+    pos->cy = normalRect.bottom - normalRect.top;
 }
 }  // namespace
 #endif
 
 /**
- * @brief 按当前状态同步窗口的系统 frame（WS_THICKFRAME / DWM 阴影 / 系统边框色）
+ * @brief 按开关与窗口状态收敛出系统 frame 状态并下发
+ * @note 原生边框窗口的 frame 由系统维护；窗口尚未创建时返回，由 showEvent 补一次
  */
 void SARibbonMainWindow::PrivateData::applyNativeFrameState()
 {
 #if defined(Q_OS_WIN) && !SARIBBON_USE_3RDPARTY_FRAMELESSHELPER
-    // 原生边框窗口的 frame 由系统维护，不能动
-    if (!isUseRibbonFrame()) {
+    if (!isUseRibbonFrame() || !q_ptr->testAttribute(Qt::WA_WState_Created)
+        || !q_ptr->testAttribute(Qt::WA_WState_Visible)) {
         return;
     }
-    // 窗口未创建/未显示时由 showEvent 统一应用
-    if (!q_ptr->testAttribute(Qt::WA_WState_Created) || !q_ptr->testAttribute(Qt::WA_WState_Visible)) {
+    const HWND hwnd = reinterpret_cast< HWND >(q_ptr->internalWinId());
+    if (!hwnd) {
         return;
     }
-    const WId wid = q_ptr->winId();
-    if (!wid) {
-        return;
+    // Qt 的模拟最大化只是把窗口铺到工作区（没有 WS_MAXIMIZE），系统 frame 仍在，DWM 会沿屏幕边缘
+    // 画边框和阴影，因此要去掉 WS_THICKFRAME；系统真最大化本身不画
+    const bool nativeMaximized   = (::IsZoomed(hwnd) != FALSE);
+    const bool emulatedMaximized = q_ptr->isMaximized() && !nativeMaximized;
+    const bool wantShadow        = mFrameShadowEnabled && !q_ptr->isFullScreen() && !emulatedMaximized;
+    const bool wantBorder        = wantShadow && mFrameBorderEnabled && !nativeMaximized;
+
+    // 与窗口实际样式比对而非另存一份状态：重复调用无副作用，窗口重建后也会自动补回。
+    // WS_THICKFRAME 是 DWM 阴影与 resize 光标的前提，不加 WS_CAPTION 以免出现系统标题栏
+    const DwmApi& api         = dwmApi();
+    const LONG_PTR style      = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const bool hasShadowFrame = (style & WS_THICKFRAME) != 0;
+    if (hasShadowFrame != wantShadow) {
+        ::SetWindowLongPtrW(hwnd, GWL_STYLE, wantShadow ? (style | WS_THICKFRAME) : (style & ~WS_THICKFRAME));
+        // 样式变化后需触发一次非客户区重算
+        ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                       SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    HWND hwnd            = reinterpret_cast< HWND >(wid);
-    const bool nativeMax = (::IsZoomed(hwnd) != FALSE);
-    // Qt 对无边框窗口的「最大化」是把窗口铺到工作区（没有 WS_MAXIMIZE），此时系统 frame 还在，
-    // DWM 会沿屏幕边缘画边框和阴影，需要临时去掉 WS_THICKFRAME；系统真最大化本来就不画
-    const bool emulatedMaximized = q_ptr->isMaximized() && !nativeMax;
-    const bool wantsSystemFrame  = mFrameShadowEnabled && !q_ptr->isFullScreen() && !emulatedMaximized;
-    applyShadowStyle(hwnd, wantsSystemFrame);
-    applyDwmShadow(hwnd, wantsSystemFrame);
-    // 最大化/全屏不显示系统边框，否则屏幕边缘会留一圈线
-    const bool maximized   = q_ptr->isMaximized() || nativeMax;
-    const bool wantsBorder = wantsSystemFrame && mFrameBorderEnabled && !maximized && !q_ptr->isFullScreen();
-    DWORD borderColor      = DWM_COLOR_NONE;
-    if (wantsBorder) {
+    // 阴影来自扩入客户区的 DWM frame：该状态可被系统单独清掉，而 WS_THICKFRAME 保持不变，
+    // 因此每次都重新下发，让阴影能自行恢复。底部 1px 是生成阴影所需的最小 frame
+    if (api.extendFrameIntoClientArea) {
+        const MARGINS margins = wantShadow ? MARGINS { 0, 0, 0, 1 } : MARGINS { 0, 0, 0, 0 };
+        api.extendFrameIntoClientArea(hwnd, &margins);
+    }
+    // 系统边框色：最大化/全屏不绘制，否则屏幕边缘会留一圈线
+    DWORD borderColor = DWM_COLOR_NONE;
+    if (wantBorder) {
         const QColor border = resolvedFrameBorderColor();
         borderColor         = RGB(border.red(), border.green(), border.blue());
     }
-    applyDwmBorderColor(hwnd, borderColor);
+    if (api.setWindowAttribute) {
+        api.setWindowAttribute(hwnd, DWM_BORDER_COLOR_ATTRIBUTE, &borderColor, sizeof(borderColor));
+    }
 #endif
 }
 
@@ -1047,14 +1002,17 @@ void SARibbonMainWindow::setFrameShadowEnabled(bool on)
  *          maximized nor fullscreen. It covers the outermost pixel row/column of the widget.
  *          Color resolution order: custom frameBorderColor() if valid, then the theme palette's
  *          "border-color" token, finally a fallback of palette window color darkened.
+ *          Child widgets paint after their parent, so a child covering the outermost pixel hides
+ *          that edge; on Windows 11 with the system shadow on, DWM draws the color on top.
  * \endif
  *
  * \if CHINESE
  * @brief 绘制可选的 1px 边框，随后执行默认的窗口内容绘制
  * @param e 绘制事件
  * @details 仅当 isFrameBorderEnabled() 为真、且窗口未最大化/全屏时绘制，铺满窗口最外一圈像素。
- *          取色顺序：自定义 frameBorderColor() 有效优先，其次主题调色板的 border-color 色板，
- *          最后退回 palette 窗口色加深
+ *          取色顺序：自定义 frameBorderColor() 优先，其次主题调色板的 border-color，最后退回
+ *          palette 窗口色加深。子控件在父窗口之后绘制，会遮挡其覆盖的那条边；Windows 11 开启
+ *          阴影时该颜色同时交给 DWM，由系统画在所有内容之上。
  * \endif
  */
 void SARibbonMainWindow::paintEvent(QPaintEvent* e)
@@ -1063,7 +1021,7 @@ void SARibbonMainWindow::paintEvent(QPaintEvent* e)
     if (d_ptr->mFrameBorderEnabled && !isMaximized() && !isFullScreen()) {
         const QColor border = d_ptr->resolvedFrameBorderColor();
         QPainter painter(this);
-        // 四条 1px 色条铺满最外圈：画笔描边的外半边会落在 rect() 之外被裁掉
+        // 四条 1px 色条铺满最外圈：画笔描边的外半边落在 rect() 之外会被裁掉
         const QRect r = rect();
         painter.fillRect(r.left(), r.top(), r.width(), 1, border);
         painter.fillRect(r.left(), r.bottom(), r.width(), 1, border);
@@ -1076,40 +1034,28 @@ void SARibbonMainWindow::paintEvent(QPaintEvent* e)
 #if defined(Q_OS_WIN) && !SARIBBON_USE_3RDPARTY_FRAMELESSHELPER
 /**
  * \if ENGLISH
- * @brief Windows non-QWK path: returns HTCAPTION for the title bar draggable area
+ * @brief Handles the native messages a Windows frameless (RibbonFrame) window needs
  * @param eventType Native event type name
  * @param message Native message (MSG on Windows)
- * @param result Output: the native hit test result to return
+ * @param result Output: the native result to return
  * @return true if the message is consumed
- * @details Returning HTCAPTION lets Windows take over the title bar drag loop, which provides
- *          the system Aero Snap behavior (drag to left/right screen edge shows the half-screen
- *          preview, drag to the top shows the maximize preview) and the native
- *          restore-by-drag for a natively maximized window. It is suppressed for fullscreen and
- *          for Qt's emulated maximize (a frameless window is moved to the work area without
- *          WS_MAXIMIZE, so the native drag would only move the whole window). Interactive child
- *          widgets (system buttons, quick access bar, right button group, application button,
- *          tab bar, title icon) are excluded so they keep receiving mouse events. Measured on
- *          Qt 5.15: QWidget::nativeEvent() receives WM_NCHITTEST (unlike the global native event
- *          filter, which only sees non-input messages). The result pointer type is long on Qt5
- *          and qintptr on Qt6 (different types on MSVC x64), so the definition below switches
- *          its signature with QT_VERSION.
+ * @details WM_NCCALCSIZE makes the client area equal to the whole window; WM_NCACTIVATE stops the
+ *          system from repainting the frame on activation; WM_WINDOWPOSCHANGING/WM_WINDOWPOSCHANGED
+ *          keep track of the normal rect and complete the restore of a natively maximized window;
+ *          WM_NCHITTEST returns HTCAPTION for the title bar so that Windows provides Aero Snap and
+ *          the restore-by-drag (the area logic lives in SA::isTitleBarDragArea()).
  * \endif
  *
  * \if CHINESE
- * @brief Windows 非 QWK 路径：标题栏可拖拽区返回 HTCAPTION
+ * @brief Windows 无边框（RibbonFrame）窗口需要的原生消息处理
  * @param eventType 原生事件类型名
  * @param message 原生消息（Windows 上为 MSG）
- * @param result 输出：返回给系统的命中测试结果
+ * @param result 输出：返回给系统的结果
  * @return true 表示消息已消费
- * @details 返回 HTCAPTION 后 Windows 接管标题栏拖拽循环，系统免费提供 Aero Snap
- *          （拖到屏幕左/右边缘出半屏预览、拖到顶部出最大化预览），系统真最大化的窗口也因此
- *          能拖动还原。全屏和 Qt 模拟最大化时不返回 HTCAPTION：无边框窗口的模拟最大化没有
- *          WS_MAXIMIZE，原生拖动只会把铺满工作区的窗口整块搬走。可交互子控件
- *          （系统按钮、快速访问栏、右侧按钮组、应用按钮、tab 栏、标题图标）被排除，
- *          保持正常接收鼠标事件。Qt 5.15 实测：QWidget::nativeEvent() 能收到
- *          WM_NCHITTEST（全局原生事件过滤器只看得到非输入消息，local filter 无此限制）。
- *          result 指针类型 Qt5 为 long、Qt6 为 qintptr（MSVC x64 上为不同类型），
- *          下方实现按 QT_VERSION 区分签名
+ * @details WM_NCCALCSIZE 让客户区等于整个窗口；WM_NCACTIVATE 阻止系统在激活/失活时重绘 frame；
+ *          WM_WINDOWPOSCHANGING/WM_WINDOWPOSCHANGED 记录普通矩形并补齐系统最大化的还原；
+ *          WM_NCHITTEST 对标题栏返回 HTCAPTION，由 Windows 提供 Aero Snap 与拖动还原
+ *          （判定逻辑见 SA::isTitleBarDragArea()）。
  * \endif
  */
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -1118,62 +1064,84 @@ bool SARibbonMainWindow::nativeEvent(const QByteArray& eventType, void* message,
 bool SARibbonMainWindow::nativeEvent(const QByteArray& eventType, void* message, long* result)
 #endif
 {
-    if (eventType == "windows_generic_MSG" && message) {
-        MSG* msg = static_cast< MSG* >(message);
-        if (d_ptr->mFrameShadowEnabled && d_ptr->isUseRibbonFrame()) {
-            // ---- DWM 阴影配套处理（issue #129）----
-            if (msg->message == WM_NCCALCSIZE) {
-                // 不调用 DefWindowProc：系统默认会留一圈非客户区（约 8px 边框），客户区比窗口
-                // 小一圈，而 Qt 对无边框窗口按「客户区 = 窗口」换算几何，二者不一致就会裁掉
-                // 边缘内容，这圈边距还会进入 Qt 的 WM_GETMINMAXINFO 让最大化尺寸越算越大。
-                // 客户区直接取窗口矩形，阴影由 WS_THICKFRAME + DwmExtendFrameIntoClientArea 提供
-                *result = 0;
-                return true;
-            } else if (msg->message == WM_NCACTIVATE) {
-                // 防失活白边：lParam 设 -1 让系统不重绘 frame（经典 frameless 做法）
-                *result = ::DefWindowProcW(msg->hwnd, WM_NCACTIVATE, msg->wParam, -1);
-                return true;
+    MSG* msg = (eventType == "windows_generic_MSG" && message) ? static_cast< MSG* >(message) : nullptr;
+    if (!msg) {
+        return QMainWindow::nativeEvent(eventType, message, result);
+    }
+    // 重写客户区与补齐还原只针对无边框窗口；原生边框窗口的 frame 由系统维护
+    const bool frameless = d_ptr->isUseRibbonFrame();
+    switch (msg->message) {
+    case WM_NCCALCSIZE:
+        if (!frameless || !d_ptr->mFrameShadowEnabled || msg->wParam != TRUE) {
+            break;
+        }
+        // 不调用 DefWindowProc：系统会留一圈非客户区（约 8px），而 Qt 对无边框窗口按「客户区 =
+        // 窗口」换算几何，二者不一致会裁掉边缘内容；这圈边距还会进入 WM_GETMINMAXINFO 让最大化
+        // 尺寸越算越大。客户区直接取窗口矩形，阴影由 WS_THICKFRAME + DwmExtendFrameIntoClientArea 提供
+        *result = 0;
+        return true;
+    case WM_NCACTIVATE:
+        if (!frameless || !d_ptr->mFrameShadowEnabled) {
+            break;
+        }
+        // lParam 传 -1 阻止系统重绘 frame，避免失活时出现白边
+        *result = ::DefWindowProcW(msg->hwnd, WM_NCACTIVATE, msg->wParam, -1);
+        return true;
+    case WM_WINDOWPOSCHANGING:
+        if (frameless && !isFullScreen()) {
+            // Qt 发起的还原（还原按钮、showNormal）与系统发起的还原（拖动、双击标题栏）都要补齐
+            completeNativeMaximizeRestore(msg->hwnd, reinterpret_cast< WINDOWPOS* >(msg->lParam),
+                                          d_ptr->mNormalRect, isMaximized());
+        }
+        break;
+    case WM_WINDOWPOSCHANGED:
+        // 跟踪普通状态的窗口矩形，供 WM_WINDOWPOSCHANGING 的还原使用
+        if (frameless && !isFullScreen() && !isMaximized() && !::IsZoomed(msg->hwnd)
+            && !::IsIconic(msg->hwnd)) {
+            ::GetWindowRect(msg->hwnd, &d_ptr->mNormalRect);
+        }
+        break;
+    case WM_NCHITTEST: {
+        SARibbonBar* rb       = ribbonBar();
+        const int titleHeight = rb ? rb->titleBarHeight() : 0;
+        // 该消息随鼠标移动高频到达，先按标题栏高度剪枝，避免无谓的坐标映射与控件遍历
+        if (titleHeight <= 0) {
+            break;
+        }
+        // lParam 是屏幕物理坐标：ScreenToClient 转窗口本地物理坐标，再除以 devicePixelRatioF
+        // 得到 Qt 本地逻辑坐标
+        POINT pt = { GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam) };
+        ::ScreenToClient(msg->hwnd, &pt);
+        const qreal dpr = devicePixelRatioF();
+        const QPoint localLogical(qRound(pt.x / dpr), qRound(pt.y / dpr));
+        if (localLogical.y() >= titleHeight) {
+            break;
+        }
+        // 需要保持可点击的控件区域（语义同 QWK 路径的 setHitTestVisible 清单）
+        const QWidget* const candidates[] = { d_ptr->mWindowButtonGroup,
+                                              rb->quickAccessBar(),
+                                              rb->rightButtonGroup(),
+                                              rb->applicationButton(),
+                                              rb->titleIconWidget(),
+                                              rb->ribbonTabBar() };
+        QList< QRect > excluded;
+        for (const QWidget* w : candidates) {
+            if (w && w->isVisible()) {
+                excluded.append(QRect(mapFromGlobal(w->mapToGlobal(QPoint(0, 0))), w->rect().size()));
             }
         }
-        if (msg->message == WM_WINDOWPOSCHANGING && d_ptr->isUseRibbonFrame() && !isMaximized() && !isFullScreen()) {
-            // Qt 发起的还原（还原按钮、拖动、showNormal）在系统真最大化下会被 Windows 弹回去，
-            // 这里补齐（见 completeNativeMaximizeRestore）
-            completeNativeMaximizeRestore(msg->hwnd, reinterpret_cast< WINDOWPOS* >(msg->lParam));
+        // 系统真最大化（Aero Snap / Win+Up，带 WS_MAXIMIZE）仍返回 HTCAPTION，交给 Windows
+        // 拖动还原；Qt 模拟最大化没有 WS_MAXIMIZE，原生拖动只会整块搬走窗口，需屏蔽
+        const bool nativeMaximized = (::IsZoomed(msg->hwnd) != FALSE);
+        if (!SA::isTitleBarDragArea(localLogical, rect(), titleHeight, excluded,
+                                    isFullScreen() || (isMaximized() && !nativeMaximized))) {
+            break;
         }
-        if (msg->message == WM_NCHITTEST) {
-            // lParam 是屏幕物理坐标：ScreenToClient 转为窗口本地物理坐标，
-            // 再除以 devicePixelRatioF 得到本地逻辑坐标（Qt 的逻辑↔物理映射关系）
-            POINT pt = { GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam) };
-            ::ScreenToClient(msg->hwnd, &pt);
-            const qreal dpr = devicePixelRatioF();
-            const QPoint localLogical(qRound(pt.x / dpr), qRound(pt.y / dpr));
-            // 收集需要保持可点击的控件区域（语义同 QWK 路径的 setHitTestVisible 清单）
-            QList< QRect > excluded;
-            SARibbonBar* rb = ribbonBar();
-            const QWidget* candidates[] = {
-                qobject_cast< QWidget* >(d_ptr->mWindowButtonGroup),
-                rb ? qobject_cast< QWidget* >(rb->quickAccessBar()) : nullptr,
-                rb ? qobject_cast< QWidget* >(rb->rightButtonGroup()) : nullptr,
-                rb ? qobject_cast< QWidget* >(rb->applicationButton()) : nullptr,
-                rb ? qobject_cast< QWidget* >(rb->titleIconWidget()) : nullptr,
-                rb ? qobject_cast< QWidget* >(rb->ribbonTabBar()) : nullptr
-            };
-            for (const QWidget* w : candidates) {
-                if (w && w->isVisible()) {
-                    excluded.append(QRect(mapFromGlobal(w->mapToGlobal(QPoint(0, 0))),
-                                          w->rect().size()));
-                }
-            }
-            const int titleHeight = ribbonBar() ? ribbonBar()->titleBarHeight() : 0;
-            // 系统真最大化（Aero Snap / Win+Up，带 WS_MAXIMIZE）时仍返回 HTCAPTION，让 Windows
-            // 还原窗口并接着拖；Qt 模拟最大化没有 WS_MAXIMIZE，原生拖动只会整体搬走窗口，需屏蔽
-            const bool nativeMaximized = (::IsZoomed(msg->hwnd) != FALSE);
-            if (SA::isTitleBarDragArea(localLogical, rect(), titleHeight, excluded,
-                                       isFullScreen() || (isMaximized() && !nativeMaximized))) {
-                *result = HTCAPTION;
-                return true;
-            }
-        }
+        *result = HTCAPTION;
+        return true;
+    }
+    default:
+        break;
     }
     return QMainWindow::nativeEvent(eventType, message, result);
 }
@@ -1198,27 +1166,47 @@ void SARibbonMainWindow::showEvent(QShowEvent* e)
 
 /**
  * \if ENGLISH
- * @brief Keeps the native frame state in sync and repaints on window state changes
+ * @brief Keeps the native frame state in sync with window state and theme changes
  * @param e Change event
- * @details Maximizing drops WS_THICKFRAME on Windows so DWM stops drawing the border/shadow
- *          around the screen edges; restoring brings it back. The repaint drops a border that
- *          may have been painted against the previous state.
+ * @details Window state: maximizing drops WS_THICKFRAME on Windows so DWM stops drawing the
+ *          border/shadow along the screen edges; restoring brings it back. Theme/palette/style
+ *          changes invalidate the cached border color so a border that follows the theme is
+ *          re-resolved.
+ * @note A recreated native window is re-applied by showEvent(); WinIdChange is not delivered to
+ *       changeEvent().
  * \endif
  *
  * \if CHINESE
- * @brief 窗口状态变化时同步系统 frame 并重绘
+ * @brief 窗口状态、主题/调色板变化时同步系统 frame 并重绘
  * @param e 变化事件
- * @details Windows 上最大化时去掉 WS_THICKFRAME，避免 DWM 在屏幕边缘画出一圈边框和阴影，
- *          还原时恢复；重绘用于擦掉按旧状态画出的边框（各平台都需要）
+ * @details 窗口状态：Windows 上最大化时去掉 WS_THICKFRAME，避免 DWM 在屏幕边缘画出一圈边框和
+ *          阴影，还原时恢复；重绘用于擦掉按旧状态画出的边框（各平台都需要）。
+ *          主题/调色板/样式变化：边框色跟随主题时缓存作废并重新解析（覆盖 setRibbonTheme()
+ *          换主题，以及外部改 QPalette / 样式表的场景）。
+ * @note 原生窗口重建由 showEvent() 重新下发；WinIdChange 不会投递到 changeEvent()
  * \endif
  */
 void SARibbonMainWindow::changeEvent(QEvent* e)
 {
     QMainWindow::changeEvent(e);
-    if (e->type() == QEvent::WindowStateChange) {
+    switch (e->type()) {
+    case QEvent::WindowStateChange:
         d_ptr->applyNativeFrameState();
-        // 状态切换过程中可能已经按旧状态画过边框，重绘一次去掉
+        // 状态切换过程中可能已按旧状态画过边框，重绘一次
         update();
+        break;
+    case QEvent::StyleChange:
+    case QEvent::PaletteChange:
+    case QEvent::ThemeChange:
+        // 边框色跟随主题时缓存作废，重新解析并下发
+        d_ptr->mThemeBorderColorResolved = false;
+        if (d_ptr->mFrameBorderEnabled && !d_ptr->mFrameBorderColor.isValid()) {
+            d_ptr->applyNativeFrameState();
+            update();
+        }
+        break;
+    default:
+        break;
     }
 }
 

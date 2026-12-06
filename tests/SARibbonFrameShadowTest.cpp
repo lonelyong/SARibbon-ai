@@ -160,6 +160,8 @@ void SARibbonFrameShadowTest::testRestoreFromNativeMaximize()
 
     const HWND hwnd   = reinterpret_cast< HWND >(w.winId());
     const QSize normal = w.size();
+    RECT beforeMaximize {};
+    QVERIFY(::GetWindowRect(hwnd, &beforeMaximize));
 
     QVERIFY(::ShowWindow(hwnd, SW_MAXIMIZE));
     QTRY_VERIFY(w.isMaximized());
@@ -178,8 +180,22 @@ void SARibbonFrameShadowTest::testRestoreFromNativeMaximize()
     RECT wr {}, cr {};
     QVERIFY(::GetWindowRect(hwnd, &wr));
     QVERIFY(::GetClientRect(hwnd, &cr));
+    // 还原后的位置必须与最大化前一致：任务栏不在底部时，系统记录的普通矩形会被 Qt 写偏
+    QCOMPARE(wr.left, beforeMaximize.left);
+    QCOMPARE(wr.top, beforeMaximize.top);
     QCOMPARE(cr.right - cr.left, wr.right - wr.left);
     QCOMPARE(cr.bottom - cr.top, wr.bottom - wr.top);
+
+    // 系统发起的还原（拖动/双击标题栏走 SC_RESTORE）：系统先摘 WS_MAXIMIZE 再移动，
+    // 只能靠 Qt 尚未同步的最大化状态识别
+    QVERIFY(::ShowWindow(hwnd, SW_MAXIMIZE));
+    QTRY_VERIFY(w.isMaximized());
+    ::SendMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+    QTRY_VERIFY(!w.isMaximized());
+    QApplication::processEvents();
+    QVERIFY(::GetWindowRect(hwnd, &wr));
+    QCOMPARE(wr.left, beforeMaximize.left);
+    QCOMPARE(wr.top, beforeMaximize.top);
     w.hide();
 #else
     QSKIP("系统最大化/还原仅在 Windows 非 QWK 路径下验证");
