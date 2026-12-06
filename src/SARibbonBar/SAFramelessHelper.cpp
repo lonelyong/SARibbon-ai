@@ -445,21 +445,19 @@ bool SAPrivateFramelessWidgetData::handleMouseMoveEvent(QMouseEvent* event)
             return (true);
         } else if (d->m_bWidgetMovable && m_bLeftButtonTitlePressed) {
             if (m_pWidget->isMaximized()) {
-                // 先求出窗口到鼠标的相对位置
-                QRect normalGeometry = m_pWidget->normalGeometry();
+                // 还原后让标题栏继续贴着光标：窗口左上角落在光标左下方（x 居中、y 下移 10 个逻辑像素）
+                const QRect normalGeometry = m_pWidget->normalGeometry();
                 m_pWidget->showNormal();
-                // 修改前：
-                // p.ry() -= 10;
-                // p.rx() -= (normalGeometry.width() / 2);
-
-                // 修改后：使用DPI缩放偏移量
-                qreal dpiScale = SAFramelessHelper::getScreenDpiScale(m_pWidget);
-                globalpos.ry() -= 10 * dpiScale;  // 缩放偏移量
-                globalpos.rx() -= (normalGeometry.width() / 2);
-
-                m_pWidget->move(globalpos);
-                // 这时要重置m_ptDragPos
-                m_ptDragPos = QPoint(normalGeometry.width() / 2, 10);
+                const qreal dpiScale = SAFramelessHelper::getScreenDpiScale(m_pWidget);
+                QPoint newPos(globalpos.x() - normalGeometry.width() / 2, globalpos.y() - qRound(10 * dpiScale));
+                // 从屏幕顶部拖动还原时，上面这 10px 偏移会把窗口顶边推到屏幕外，上边框和上阴影
+                // 就看不见了，和点还原按钮的结果不一致；这里把顶边夹回屏幕可用区域
+                if (const QScreen* screen = QGuiApplication::screenAt(globalpos)) {
+                    newPos.setY(qMax(newPos.y(), screen->availableGeometry().top()));
+                }
+                m_pWidget->move(newPos);
+                // 用实际使用的偏移量重置抓取点，避免 DPI 缩放时下一次移动跳一下
+                m_ptDragPos = globalpos - newPos;
                 return (true);
             }
 

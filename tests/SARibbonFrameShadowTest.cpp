@@ -22,6 +22,7 @@ private slots:
     void testDefaultsAndSignals();
     void testEnableShadowWindowAlive();
     void testClientAreaCoversWholeWindow();
+    void testRestoreFromNativeMaximize();
 };
 
 void SARibbonFrameShadowTest::testDefaultsAndSignals()
@@ -138,6 +139,50 @@ void SARibbonFrameShadowTest::testClientAreaCoversWholeWindow()
     w.hide();
 #else
     QSKIP("原生客户区尺寸仅在 Windows 非 QWK 路径下验证");
+#endif
+}
+
+/**
+ * 系统真最大化（Aero Snap / Win+Up，窗口带 WS_MAXIMIZE）后还原必须回到普通几何：
+ * Qt 对无边框窗口的还原只做 MoveWindow，既不清 WS_MAXIMIZE，也没有记录普通几何
+ * （m_savedFrameGeometry 只在自己最大化时写入），所以还原按钮点了没反应、拖动还原会
+ * 卡在最大化尺寸上。旧实现下本用例会停在最大化或缩到最小尺寸。
+ */
+void SARibbonFrameShadowTest::testRestoreFromNativeMaximize()
+{
+#if defined(Q_OS_WIN) && !SARIBBON_USE_3RDPARTY_FRAMELESSHELPER
+    SARibbonMainWindow w;
+    w.setFrameShadowEnabled(true);
+    w.resize(640, 400);
+    w.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&w));
+    QApplication::processEvents();
+
+    const HWND hwnd   = reinterpret_cast< HWND >(w.winId());
+    const QSize normal = w.size();
+
+    QVERIFY(::ShowWindow(hwnd, SW_MAXIMIZE));
+    QTRY_VERIFY(w.isMaximized());
+    QVERIFY(::IsZoomed(hwnd));
+
+    // 还原按钮与拖动还原最终都走 showNormal()
+    w.showNormal();
+    QTRY_VERIFY(!w.isMaximized());
+    QApplication::processEvents();
+
+    QVERIFY2(!::IsZoomed(hwnd), "the native maximize style must be cleared on restore");
+    QVERIFY2((::GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZE) == 0,
+             "WS_MAXIMIZE must be cleared on restore");
+    QCOMPARE(w.size(), normal);
+
+    RECT wr {}, cr {};
+    QVERIFY(::GetWindowRect(hwnd, &wr));
+    QVERIFY(::GetClientRect(hwnd, &cr));
+    QCOMPARE(cr.right - cr.left, wr.right - wr.left);
+    QCOMPARE(cr.bottom - cr.top, wr.bottom - wr.top);
+    w.hide();
+#else
+    QSKIP("系统最大化/还原仅在 Windows 非 QWK 路径下验证");
 #endif
 }
 

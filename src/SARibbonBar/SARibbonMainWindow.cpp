@@ -86,10 +86,11 @@ bool isTitleBarDragArea(const QPoint& localPos,
                         const QRect& windowRect,
                         int titleHeight,
                         const QList< QRect >& excludedRects,
-                        bool maximizedOrFullscreen)
+                        bool suppressDrag)
 {
-    if (maximizedOrFullscreen) {
-        // 最大化/全屏时不返回 HTCAPTION，避免"最大化状态下拖动窗口"的怪异行为
+    if (suppressDrag) {
+        // 模拟最大化/全屏时不返回 HTCAPTION：窗口没有 WS_MAXIMIZE，系统拖动只会整块移动窗口，
+        // 不会还原，看起来像"最大化的窗口被拖着跑"
         return false;
     }
     if (titleHeight <= 0 || !windowRect.contains(localPos)) {
@@ -912,6 +913,40 @@ void applyDwmBorderColor(HWND hwnd, DWORD color)
         fn(hwnd, DWM_BORDER_COLOR_ATTRIBUTE, &color, sizeof(color));
     }
 }
+
+// 系统真最大化（Aero Snap、Win+Up）的窗口再还原时，Qt 只做 MoveWindow：既不清 WS_MAXIMIZE，
+// 也没有记录普通几何（m_savedFrameGeometry 只在自己最大化时写入），Windows 会把这次移动弹回
+// 最大化尺寸，表现为还原按钮点了没反应、拖动还原卡在最大化尺寸上。
+// 这里补齐这次还原：摘掉 WS_MAXIMIZE，并用系统记录的普通位置（GetWindowPlacement）覆盖 Qt
+// 传下来的无效几何，返回 true 表示已改写这次 WINDOWPOS。
+// 只处理比工作区更小的几何（真正的还原），最大化本身是从小变大，不受影响。
+bool completeNativeMaximizeRestore(HWND hwnd, WINDOWPOS* pos)
+{
+    if (!pos || (pos->flags & SWP_NOSIZE) || !::IsZoomed(hwnd)) {
+        return false;
+    }
+    MONITORINFO monitorInfo {};
+    monitorInfo.cbSize = sizeof(MONITORINFO);
+    WINDOWPLACEMENT placement {};
+    placement.length = sizeof(WINDOWPLACEMENT);
+    if (!::GetMonitorInfoW(::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitorInfo)
+        || !::GetWindowPlacement(hwnd, &placement)) {
+        return false;
+    }
+    const int workWidth  = monitorInfo.rcWork.right - monitorInfo.rcWork.left;
+    const int workHeight = monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
+    if (pos->cx >= workWidth && pos->cy >= workHeight) {
+        return false;
+    }
+    const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+    ::SetWindowLongPtrW(hwnd, GWL_STYLE, style & ~WS_MAXIMIZE);
+    const RECT& normal = placement.rcNormalPosition;
+    pos->x             = normal.left;
+    pos->y             = normal.top;
+    pos->cx            = normal.right - normal.left;
+    pos->cy            = normal.bottom - normal.top;
+    return true;
+}
 }  // namespace
 #endif
 
@@ -1048,12 +1083,15 @@ void SARibbonMainWindow::paintEvent(QPaintEvent* e)
  * @return true if the message is consumed
  * @details Returning HTCAPTION lets Windows take over the title bar drag loop, which provides
  *          the system Aero Snap behavior (drag to left/right screen edge shows the half-screen
- *          preview, drag to the top shows the maximize preview). Interactive child widgets
- *          (system buttons, quick access bar, right button group, application button, tab bar,
- *          title icon) are excluded so they keep receiving mouse events. Measured on Qt 5.15:
- *          QWidget::nativeEvent() receives WM_NCHITTEST (unlike the global native event filter,
- *          which only sees non-input messages). The result pointer type is long on Qt5 and
- *          qintptr on Qt6 (different types on MSVC x64), so the definition below switches
+ *          preview, drag to the top shows the maximize preview) and the native
+ *          restore-by-drag for a natively maximized window. It is suppressed for fullscreen and
+ *          for Qt's emulated maximize (a frameless window is moved to the work area without
+ *          WS_MAXIMIZE, so the native drag would only move the whole window). Interactive child
+ *          widgets (system buttons, quick access bar, right button group, application button,
+ *          tab bar, title icon) are excluded so they keep receiving mouse events. Measured on
+ *          Qt 5.15: QWidget::nativeEvent() receives WM_NCHITTEST (unlike the global native event
+ *          filter, which only sees non-input messages). The result pointer type is long on Qt5
+ *          and qintptr on Qt6 (different types on MSVC x64), so the definition below switches
  *          its signature with QT_VERSION.
  * \endif
  *
@@ -1064,7 +1102,9 @@ void SARibbonMainWindow::paintEvent(QPaintEvent* e)
  * @param result 输出：返回给系统的命中测试结果
  * @return true 表示消息已消费
  * @details 返回 HTCAPTION 后 Windows 接管标题栏拖拽循环，系统免费提供 Aero Snap
- *          （拖到屏幕左/右边缘出半屏预览、拖到顶部出最大化预览）。可交互子控件
+ *          （拖到屏幕左/右边缘出半屏预览、拖到顶部出最大化预览），系统真最大化的窗口也因此
+ *          能拖动还原。全屏和 Qt 模拟最大化时不返回 HTCAPTION：无边框窗口的模拟最大化没有
+ *          WS_MAXIMIZE，原生拖动只会把铺满工作区的窗口整块搬走。可交互子控件
  *          （系统按钮、快速访问栏、右侧按钮组、应用按钮、tab 栏、标题图标）被排除，
  *          保持正常接收鼠标事件。Qt 5.15 实测：QWidget::nativeEvent() 能收到
  *          WM_NCHITTEST（全局原生事件过滤器只看得到非输入消息，local filter 无此限制）。
@@ -1095,6 +1135,11 @@ bool SARibbonMainWindow::nativeEvent(const QByteArray& eventType, void* message,
                 return true;
             }
         }
+        if (msg->message == WM_WINDOWPOSCHANGING && d_ptr->isUseRibbonFrame() && !isMaximized() && !isFullScreen()) {
+            // Qt 发起的还原（还原按钮、拖动、showNormal）在系统真最大化下会被 Windows 弹回去，
+            // 这里补齐（见 completeNativeMaximizeRestore）
+            completeNativeMaximizeRestore(msg->hwnd, reinterpret_cast< WINDOWPOS* >(msg->lParam));
+        }
         if (msg->message == WM_NCHITTEST) {
             // lParam 是屏幕物理坐标：ScreenToClient 转为窗口本地物理坐标，
             // 再除以 devicePixelRatioF 得到本地逻辑坐标（Qt 的逻辑↔物理映射关系）
@@ -1120,8 +1165,11 @@ bool SARibbonMainWindow::nativeEvent(const QByteArray& eventType, void* message,
                 }
             }
             const int titleHeight = ribbonBar() ? ribbonBar()->titleBarHeight() : 0;
+            // 系统真最大化（Aero Snap / Win+Up，带 WS_MAXIMIZE）时仍返回 HTCAPTION，让 Windows
+            // 还原窗口并接着拖；Qt 模拟最大化没有 WS_MAXIMIZE，原生拖动只会整体搬走窗口，需屏蔽
+            const bool nativeMaximized = (::IsZoomed(msg->hwnd) != FALSE);
             if (SA::isTitleBarDragArea(localLogical, rect(), titleHeight, excluded,
-                                       isMaximized() || isFullScreen())) {
+                                       isFullScreen() || (isMaximized() && !nativeMaximized))) {
                 *result = HTCAPTION;
                 return true;
             }

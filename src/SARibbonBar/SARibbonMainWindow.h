@@ -25,12 +25,15 @@ namespace SA {
 //   - titleHeight: title bar height in logical pixels
 //   - excludedRects: global-exclusion candidate widget rects, mapped into the window's local
 //     logical coordinates (system buttons, quick access bar, tab bar, application button, ...)
-//   - maximizedOrFullscreen: no HTCAPTION when the window is maximized or fullscreen
+//   - suppressDrag: no HTCAPTION. Set for fullscreen and for Qt's emulated maximize (a frameless
+//     window is moved to the work area without WS_MAXIMIZE, so the native drag would just move the
+//     whole maximized-size window instead of restoring it). A natively maximized window
+//     (Aero Snap / Win+Up, WS_MAXIMIZE set) must keep the native drag so Windows restores it.
 bool SA_RIBBON_EXPORT isTitleBarDragArea(const QPoint& localPos,
                                          const QRect& windowRect,
                                          int titleHeight,
                                          const QList<QRect>& excludedRects,
-                                         bool maximizedOrFullscreen);
+                                         bool suppressDrag);
 }
 /**
  * \if ENGLISH
